@@ -36,6 +36,7 @@ URI = re.compile(r"^https://[a-z0-9][a-z0-9.-]*/[A-Za-z0-9._/:-]{0,120}$")
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 SIG = re.compile(r"^[0-9a-f]{8,64}$")
 STAMP = re.compile(r"^\d{8}T\d{6}Z$")
+REF_PREFIX = "refs/tags/"
 
 
 def _fail():
@@ -176,7 +177,7 @@ def verify(state, keys):
     expected = hmac.new(
         secret.encode("utf-8"), state["canonical"].encode("utf-8"), hashlib.sha256
     ).hexdigest()
-    if expected.startswith(state["sig"]):
+    if hmac.compare_digest(expected, state["sig"]):
         return {
             "state": "verified",
             "stage": "verify",
@@ -206,39 +207,87 @@ def bind(state, policy):
     if not isinstance(policy, dict) or set(policy) != set(POLICY_KEYS):
         _fail()
     statement = state["statement"]
-    carry = list(state["subjects"])
     builders = policy["builders"]
     sources = policy["sources"]
     expected = policy["subjects"]
     materials = policy["materials"]
     max_age = policy["maxAge"]
-    if not isinstance(builders, list) or not builders:
+    if not isinstance(builders, list) or not builders or not all(
+        isinstance(item, str) for item in builders
+    ):
         _fail()
-    if not isinstance(sources, list) or not isinstance(expected, dict):
+    if not isinstance(sources, list) or not sources or not all(
+        isinstance(item, str) for item in sources
+    ):
         _fail()
-    if not isinstance(materials, list) or not isinstance(max_age, int):
+    if not isinstance(expected, dict) or not all(
+        isinstance(name, str) and isinstance(digest, str)
+        for name, digest in expected.items()
+    ):
+        _fail()
+    if not isinstance(materials, list) or not all(isinstance(item, dict) for item in materials):
+        _fail()
+    if not isinstance(max_age, int) or isinstance(max_age, bool) or max_age < 0:
         _fail()
     if not isinstance(policy["now"], str) or STAMP.match(policy["now"]) is None:
         _fail()
-    if not any(statement["builder"].startswith(item) for item in builders):
-        return dict(state, stage="bind", stages=list(STAGES[:4]), decision="rejected",
-                    reason="untrusted_builder", subjects=carry)
+
+    def reject(reason):
+        # Every binding refusal rolls back to this stage: no subject or audit
+        # data may survive a rejected decision.
+        return dict(
+            state,
+            stage="bind",
+            stages=list(STAGES[:4]),
+            decision="rejected",
+            reason=reason,
+            subjects=[],
+            audit=[],
+        )
+
+    # Builder identity must be verbatim equal to a whitelisted entry; prefix
+    # or substring matches would let a look-alike builder id impersonate it.
+    if statement["builder"] not in builders:
+        return reject("untrusted_builder")
     if statement["source"]["uri"] not in sources:
-        return dict(state, stage="bind", stages=list(STAGES[:4]), decision="rejected",
-                    reason="untrusted_source", subjects=carry)
-    if not statement["source"]["ref"].startswith("refs/"):
-        return dict(state, stage="bind", stages=list(STAGES[:4]), decision="rejected",
-                    reason="untrusted_ref", subjects=carry)
-    digests = [item["digest"] for item in statement["subject"]]
-    if not set(digests) & set(expected.values()):
-        return dict(state, stage="bind", stages=list(STAGES[:4]), decision="rejected",
-                    reason="subject_mismatch", subjects=carry)
-    if statement["materials"]:
-        allowed = {item["uri"]: item["digest"] for item in materials}
-        for item in statement["materials"]:
-            if allowed.get(item["uri"]) != item["digest"]:
-                return dict(state, stage="bind", stages=list(STAGES[:4]), decision="rejected",
-                            reason="material_mismatch", subjects=carry)
+        return reject("untrusted_source")
+    tag_ref = statement["source"]["ref"]
+    if not tag_ref.startswith(REF_PREFIX) or tag_ref[len(REF_PREFIX):] == "":
+        return reject("untrusted_ref")
+
+    # Subjects bind name and digest as a pair; a legal digest attached to an
+    # unrelated name must not pass, and a name may never appear twice.
+    seen_names = set()
+    for item in statement["subject"]:
+        if item["name"] in seen_names:
+            return reject("duplicate_subject")
+        seen_names.add(item["name"])
+        if expected.get(item["name"]) != item["digest"]:
+            return reject("subject_mismatch")
+
+    # The material list must never be empty (traceability) and every entry has
+    # to match the policy pin on both its address and its digest.
+    if not statement["materials"]:
+        return reject("material_mismatch")
+    allowed = {item["uri"]: item["digest"] for item in materials}
+    for item in statement["materials"]:
+        if allowed.get(item["uri"]) != item["digest"]:
+            return reject("material_mismatch")
+
+    invocation = statement["invocation"]
+    if statement["createdOn"] != invocation["finishedOn"]:
+        return reject("created_mismatch")
+    if _stamp(invocation["startedOn"]) > _stamp(invocation["finishedOn"]):
+        return reject("timeline_mismatch")
+
+    # Freshness window: the age must sit inside [0, max_age]. A future
+    # creation time is refused just like an expired one.
+    age = (_stamp(policy["now"]) - _stamp(statement["createdOn"])).total_seconds()
+    if age < 0:
+        return reject("future_provenance")
+    if age > max_age:
+        return reject("stale_provenance")
+
     return dict(
         state,
         stage="bind",
@@ -246,6 +295,7 @@ def bind(state, policy):
         decision="accepted",
         reason="provenance_bound",
         subjects=[dict(item) for item in statement["subject"]],
+        audit=[],
     )
 
 
@@ -311,7 +361,7 @@ def run_attest(bundle):
             "stage": "bind",
             "stages": list(STAGES[:4]),
             "reason": bound["reason"],
-            "subjects": bound["subjects"],
+            "subjects": [],
             "audit": [],
         }
     return emit(bound)
